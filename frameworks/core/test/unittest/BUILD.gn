@@ -93,6 +93,7 @@ ohos_unittest("common_event_test") {
     "init:libbegetutil",
     "ipc:ipc_core",
     "ffrt:libffrt",
+    "samgr:samgr_proxy",
   ]
 }
 
@@ -147,7 +148,8 @@ ohos_unittest("common_event_stub_test") {
     "hilog:libhilog",
     "init:libbegetutil",
     "ipc:ipc_core",
-    "ffrt:libffrt"
+    "ffrt:libffrt",
+    "samgr:samgr_proxy",
   ]
 }
 
