@@ -1017,6 +1017,17 @@ public:
     static const std::string COMMON_EVENT_DISK_VOLUME_STATE_CHANGE;
 
     /**
+     * Indicates external storage state changes, such as optical drive insertion/removal,
+     * volume mount/unmount.
+     * The event carries one of the following states: DISK_INSERTED, DISK_REMOVED, VOLUME_MOUNTED,
+     * VOLUME_UNMOUNTED.
+     * To subscribe to this common event, your application must have the
+     * ohos.permission.GET_STORAGE_VOLUME_INFO permission.
+     * This common event can be published only by system applications.
+     */
+    static const std::string COMMON_EVENT_EXTERNAL_STORAGE_STATE_CHANGE;
+
+    /**
      * Indicates the action of a common event that an external storage device was ejected.
      * To subscribe to this common event, your application must have the ohos.permission.STORAGE_MANAGER permission.
      * This common event can be published only by system applications.
