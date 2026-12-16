@@ -495,6 +495,9 @@ napi_value SupportInit(napi_env env, napi_value exports)
     SetNamedPropertyByStr(
         env, obj, EventFwk::CommonEventSupport::COMMON_EVENT_DISK_VOLUME_STATE_CHANGE,
         "COMMON_EVENT_DISK_VOLUME_STATE_CHANGE");
+    SetNamedPropertyByStr(
+        env, obj, EventFwk::CommonEventSupport::COMMON_EVENT_EXTERNAL_STORAGE_STATE_CHANGE,
+        "COMMON_EVENT_EXTERNAL_STORAGE_STATE_CHANGE");
     SetNamedPropertyByStr(env, obj, EventFwk::CommonEventSupport::COMMON_EVENT_DISK_EJECT, "COMMON_EVENT_DISK_EJECT");
     SetNamedPropertyByStr(
         env, obj, EventFwk::CommonEventSupport::COMMON_EVENT_VOLUME_REMOVED, "COMMON_EVENT_VOLUME_REMOVED");
