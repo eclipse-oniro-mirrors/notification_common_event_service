@@ -14,7 +14,9 @@
  */
 
 #include <gtest/gtest.h>
+#include <atomic>
 #include <numeric>
+#include <thread>
 #define private public
 #include "ability_manager_helper.h"
 #undef private
@@ -45,13 +47,17 @@ void AbilityManagerHelperTest::SetUpTestCase(void)
 {}
 
 void AbilityManagerHelperTest::TearDownTestCase(void)
-{}
+{
+    DelayedSingleton<AbilityManagerHelper>::DestroyInstance();
+}
 
 void AbilityManagerHelperTest::SetUp(void)
 {}
 
 void AbilityManagerHelperTest::TearDown(void)
 {}
+
+std::atomic<bool> g_mockOnReceiveEventCalled{false};
 
 class MockStaticSubscriber : public StaticSubscriberStub {
 public:
@@ -60,6 +66,7 @@ public:
 
     ErrCode OnReceiveEvent(const CommonEventData& data) override
     {
+        g_mockOnReceiveEventCalled = true;
         return ERR_OK;
     }
 };
@@ -317,12 +324,16 @@ HWTEST_F(AbilityManagerHelperTest, AbilityManagerHelper_1400, Level1)
 
 /**
 * @tc.name  : ConnectAbility_RealDelay_Disconnect_0001
-* @tc.desc  : Verify that ConnectAbility auto-releases the connection after the delay task.
+* @tc.desc  : Verify that a pending connection is kept before connect done and released after connect done.
 * @tc.type: FUNC
 */
 HWTEST_F(AbilityManagerHelperTest, ConnectAbility_RealDelay_Disconnect_0001, Level1)
 {
-    auto abilityManagerHelper = std::make_shared<AbilityManagerHelper>();
+    auto abilityManagerHelper = AbilityManagerHelper::GetInstance();
+    ASSERT_NE(abilityManagerHelper, nullptr);
+    abilityManagerHelper->disconnectDelayTimeMs_ = 100;
+    abilityManagerHelper->subscriberConnection_.clear();
+    g_mockOnReceiveEventCalled = false;
     sptr<MockIAbilityManager> mockAbilityMgr = new MockIAbilityManager();
     MockSaProxy(mockAbilityMgr);
 
@@ -334,22 +345,340 @@ HWTEST_F(AbilityManagerHelperTest, ConnectAbility_RealDelay_Disconnect_0001, Lev
     CommonEventData event;
     sptr<IRemoteObject> callerToken = nullptr;
     int32_t userId = 1;
-    CommonEventData data;
     std::string connectionKey =
         want.GetBundle() + "_" + want.GetElement().GetAbilityName() + "_" + std::to_string(userId);
     EXPECT_CALL(*mockAbilityMgr, ConnectAbility(::testing::_, ::testing::_, ::testing::_, ::testing::_))
         .Times(1)
         .WillOnce(::testing::Return(ERR_OK));
+    EXPECT_CALL(*mockAbilityMgr, DisconnectAbility(::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Return(ERR_OK));
 
     int result1 = abilityManagerHelper->ConnectAbility(want, event, callerToken, userId);
+    EXPECT_EQ(result1, ERR_OK);
 
     auto it = abilityManagerHelper->subscriberConnection_.find(connectionKey);
+    ASSERT_NE(it, abilityManagerHelper->subscriberConnection_.end());
+    sptr<StaticSubscriberConnection> connection = it->second;
+
+    ffrt::this_task::sleep_for(std::chrono::milliseconds(1000));
+
+    // The connect callback has not arrived yet, so the pending connection must stay in the map.
+    it = abilityManagerHelper->subscriberConnection_.find(connectionKey);
     EXPECT_NE(it, abilityManagerHelper->subscriberConnection_.end());
 
-    ffrt::this_task::sleep_for(std::chrono::seconds(16));
+    sptr<IRemoteObject> remote = new MockStaticSubscriber();
+    connection->OnAbilityConnectDone(element, remote, ERR_OK);
+    ffrt::this_task::sleep_for(std::chrono::milliseconds(1000));
 
+    // The cached event is delivered and the idle timer releases the connection from the singleton map.
+    EXPECT_TRUE(g_mockOnReceiveEventCalled.load());
     it = abilityManagerHelper->subscriberConnection_.find(connectionKey);
     EXPECT_EQ(it, abilityManagerHelper->subscriberConnection_.end());
+    EXPECT_EQ(connection->proxy_, nullptr);
+    abilityManagerHelper->disconnectDelayTimeMs_ = 15000;
+}
+
+/**
+* @tc.name  : DisconnectAbility_Result_FailRetry_0001
+* @tc.desc  : Verify that a failed ability manager DisconnectAbility keeps the connection and delayed retry succeeds.
+* @tc.type: FUNC
+*/
+HWTEST_F(AbilityManagerHelperTest, DisconnectAbility_Result_FailRetry_0001, Level1)
+{
+    auto abilityManagerHelper = std::make_shared<AbilityManagerHelper>();
+    abilityManagerHelper->disconnectDelayTimeMs_ = 100;
+    sptr<MockIAbilityManager> mockAbilityMgr = new MockIAbilityManager();
+    MockSaProxy(mockAbilityMgr);
+    CommonEventData data;
+    sptr<StaticSubscriberConnection> connection = new (std::nothrow) StaticSubscriberConnection(data, "test_key");
+    sptr<IRemoteObject> remote = new MockStaticSubscriber();
+    connection->InitProxy(remote);
+    abilityManagerHelper->subscriberConnection_.emplace("test_key", connection);
+
+    EXPECT_CALL(*mockAbilityMgr, DisconnectAbility(::testing::_))
+        .Times(2)
+        .WillOnce(::testing::Return(ERR_INVALID_VALUE))
+        .WillOnce(::testing::Return(ERR_OK));
+
+    abilityManagerHelper->DisconnectAbility(connection, "");
+    EXPECT_EQ(abilityManagerHelper->subscriberConnection_.size(), 1);
+    EXPECT_NE(connection->proxy_, nullptr);
+    EXPECT_FALSE(connection->IsDisconnecting());
+
+    ffrt::this_task::sleep_for(std::chrono::milliseconds(1000));
+    EXPECT_EQ(abilityManagerHelper->subscriberConnection_.size(), 0);
+    EXPECT_EQ(connection->proxy_, nullptr);
+    EXPECT_FALSE(connection->IsDisconnecting());
+}
+
+/**
+* @tc.name  : DisconnectAbility_Disconnected_SkipRetry_0001
+* @tc.desc  : Verify that DisconnectAbility does not retry when the connection is marked disconnected during IPC.
+* @tc.type: FUNC
+*/
+HWTEST_F(AbilityManagerHelperTest, DisconnectAbility_Disconnected_SkipRetry_0001, Level1)
+{
+    auto abilityManagerHelper = std::make_shared<AbilityManagerHelper>();
+    abilityManagerHelper->disconnectDelayTimeMs_ = 100;
+    sptr<MockIAbilityManager> mockAbilityMgr = new MockIAbilityManager();
+    MockSaProxy(mockAbilityMgr);
+    CommonEventData data;
+    sptr<StaticSubscriberConnection> connection = new (std::nothrow) StaticSubscriberConnection(data, "test_key");
+    abilityManagerHelper->subscriberConnection_.emplace("test_key", connection);
+
+    EXPECT_CALL(*mockAbilityMgr, DisconnectAbility(::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Invoke([&](const sptr<AAFwk::IAbilityConnection> &) {
+            connection->MarkDisconnected();
+            return ERR_INVALID_VALUE;
+        }));
+
+    abilityManagerHelper->DisconnectAbility(connection, "");
+    ffrt::this_task::sleep_for(std::chrono::milliseconds(1000));
+    EXPECT_TRUE(connection->IsDisconnected());
+    EXPECT_FALSE(connection->IsDisconnecting());
+}
+
+/**
+* @tc.name  : ConnectAbility_SyncFail_Cleanup_0001
+* @tc.desc  : Verify that a synchronous ability manager ConnectAbility failure removes the pending
+*             connection from the map.
+* @tc.type: FUNC
+*/
+HWTEST_F(AbilityManagerHelperTest, ConnectAbility_SyncFail_Cleanup_0001, Level1)
+{
+    auto abilityManagerHelper = std::make_shared<AbilityManagerHelper>();
+    sptr<MockIAbilityManager> mockAbilityMgr = new MockIAbilityManager();
+    MockSaProxy(mockAbilityMgr);
+    Want want;
+    CommonEventData event;
+    sptr<IRemoteObject> callerToken = nullptr;
+    const int32_t userId = 1;
+    EXPECT_CALL(*mockAbilityMgr, ConnectAbility(::testing::_, ::testing::_, ::testing::_, ::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Return(ERR_INVALID_VALUE));
+
+    int result = abilityManagerHelper->ConnectAbility(want, event, callerToken, userId);
+    EXPECT_EQ(result, ERR_INVALID_VALUE);
+    EXPECT_EQ(abilityManagerHelper->subscriberConnection_.size(), 0);
+}
+
+/**
+* @tc.name  : DisconnectDone_Reconnect_0001
+* @tc.desc  : Verify that a new connection can be established after an ability manager disconnect done cleanup.
+* @tc.type: FUNC
+*/
+HWTEST_F(AbilityManagerHelperTest, DisconnectDone_Reconnect_0001, Level1)
+{
+    auto abilityManagerHelper = std::make_shared<AbilityManagerHelper>();
+    sptr<MockIAbilityManager> mockAbilityMgr = new MockIAbilityManager();
+    MockSaProxy(mockAbilityMgr);
+    Want want;
+    want.SetBundle("test.bundle");
+    ElementName element;
+    element.SetAbilityName("TestAbility");
+    want.SetElement(element);
+    CommonEventData event;
+    sptr<IRemoteObject> callerToken = nullptr;
+    const int32_t userId = 1;
+    std::string connectionKey =
+        want.GetBundle() + "_" + want.GetElement().GetAbilityName() + "_" + std::to_string(userId);
+    CommonEventData data;
+    sptr<StaticSubscriberConnection> oldConnection =
+        new (std::nothrow) StaticSubscriberConnection(data, connectionKey);
+    abilityManagerHelper->subscriberConnection_.emplace(connectionKey, oldConnection);
+    abilityManagerHelper->HandleDisconnectDone(oldConnection);
+    EXPECT_EQ(abilityManagerHelper->subscriberConnection_.size(), 0);
+
+    EXPECT_CALL(*mockAbilityMgr, ConnectAbility(::testing::_, ::testing::_, ::testing::_, ::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Return(ERR_OK));
+    int result = abilityManagerHelper->ConnectAbility(want, event, callerToken, userId);
+    EXPECT_EQ(result, ERR_OK);
+    auto it = abilityManagerHelper->subscriberConnection_.find(connectionKey);
+    ASSERT_NE(it, abilityManagerHelper->subscriberConnection_.end());
+    EXPECT_NE(it->second, oldConnection);
+}
+
+/**
+* @tc.name  : HandleDisconnectDone_Cleanup_0001
+* @tc.desc  : Verify that ability manager disconnect done removes the connection and ignores a late connect callback.
+* @tc.type: FUNC
+*/
+HWTEST_F(AbilityManagerHelperTest, HandleDisconnectDone_Cleanup_0001, Level1)
+{
+    auto abilityManagerHelper = std::make_shared<AbilityManagerHelper>();
+    CommonEventData data;
+    sptr<StaticSubscriberConnection> connection = new (std::nothrow) StaticSubscriberConnection(data, "test_key");
+    sptr<IRemoteObject> remote = new MockStaticSubscriber();
+    connection->InitProxy(remote);
+    abilityManagerHelper->subscriberConnection_.emplace("test_key", connection);
+
+    abilityManagerHelper->HandleDisconnectDone(connection);
+    EXPECT_EQ(abilityManagerHelper->subscriberConnection_.size(), 0);
+    EXPECT_EQ(connection->proxy_, nullptr);
+    EXPECT_TRUE(connection->IsDisconnected());
+
+    AppExecFwk::ElementName element;
+    sptr<IRemoteObject> lateRemote = new MockStaticSubscriber();
+    connection->OnAbilityConnectDone(element, lateRemote, ERR_OK);
+    EXPECT_EQ(connection->proxy_, nullptr);
+    EXPECT_EQ(connection->events_.size(), 1U);
+
+    // Events arriving after the connection is disconnected are dropped instead of being cached on an orphan.
+    connection->NotifyEvent(data);
+    EXPECT_EQ(connection->events_.size(), 1U);
+}
+
+/**
+* @tc.name  : ConnectAbility_NoLockDuringBinder_0001
+* @tc.desc  : Verify that the helper mutex is not held during the ability manager ConnectAbility binder call.
+* @tc.type: FUNC
+*/
+HWTEST_F(AbilityManagerHelperTest, ConnectAbility_NoLockDuringBinder_0001, Level1)
+{
+    auto abilityManagerHelper = std::make_shared<AbilityManagerHelper>();
+    sptr<MockIAbilityManager> mockAbilityMgr = new MockIAbilityManager();
+    MockSaProxy(mockAbilityMgr);
+    Want want;
+    CommonEventData event;
+    sptr<IRemoteObject> callerToken = nullptr;
+    const int32_t userId = 1;
+
+    bool lockFreeDuringIpc = false;
+    EXPECT_CALL(*mockAbilityMgr, ConnectAbility(::testing::_, ::testing::_, ::testing::_, ::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Invoke([&](const Want &, const sptr<AAFwk::IAbilityConnection> &,
+            const sptr<IRemoteObject> &, int32_t) {
+            lockFreeDuringIpc = abilityManagerHelper->mutex_.try_lock();
+            if (lockFreeDuringIpc) {
+                abilityManagerHelper->mutex_.unlock();
+            }
+            return ERR_OK;
+        }));
+
+    int result = abilityManagerHelper->ConnectAbility(want, event, callerToken, userId);
+    EXPECT_EQ(result, ERR_OK);
+    EXPECT_TRUE(lockFreeDuringIpc);
+}
+
+/**
+* @tc.name  : DisconnectAbility_NoLockDuringBinder_0001
+* @tc.desc  : Verify that the helper mutex is not held during the ability manager DisconnectAbility binder call.
+* @tc.type: FUNC
+*/
+HWTEST_F(AbilityManagerHelperTest, DisconnectAbility_NoLockDuringBinder_0001, Level1)
+{
+    auto abilityManagerHelper = std::make_shared<AbilityManagerHelper>();
+    sptr<MockIAbilityManager> mockAbilityMgr = new MockIAbilityManager();
+    MockSaProxy(mockAbilityMgr);
+    CommonEventData data;
+    sptr<StaticSubscriberConnection> connection = new (std::nothrow) StaticSubscriberConnection(data, "test_key");
+    abilityManagerHelper->subscriberConnection_.emplace("test_key", connection);
+
+    bool lockFreeDuringIpc = false;
+    EXPECT_CALL(*mockAbilityMgr, DisconnectAbility(::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Invoke([&](const sptr<AAFwk::IAbilityConnection> &) {
+            lockFreeDuringIpc = abilityManagerHelper->mutex_.try_lock();
+            if (lockFreeDuringIpc) {
+                abilityManagerHelper->mutex_.unlock();
+            }
+            return ERR_OK;
+        }));
+
+    abilityManagerHelper->DisconnectAbility(connection, "");
+    EXPECT_TRUE(lockFreeDuringIpc);
+    EXPECT_EQ(abilityManagerHelper->subscriberConnection_.size(), 0);
+}
+
+/**
+* @tc.name  : RemoveConnection_NoLockDuringBinder_0001
+* @tc.desc  : Verify that the helper mutex is not held during the ability manager DisconnectAbility call
+*             in RemoveConnection.
+* @tc.type: FUNC
+*/
+HWTEST_F(AbilityManagerHelperTest, RemoveConnection_NoLockDuringBinder_0001, Level1)
+{
+    auto abilityManagerHelper = std::make_shared<AbilityManagerHelper>();
+    sptr<MockIAbilityManager> mockAbilityMgr = new MockIAbilityManager();
+    MockSaProxy(mockAbilityMgr);
+    CommonEventData data;
+    sptr<StaticSubscriberConnection> connection = new (std::nothrow) StaticSubscriberConnection(data, "test_key");
+    abilityManagerHelper->subscriberConnection_.emplace("test_key", connection);
+
+    bool lockFreeDuringIpc = false;
+    EXPECT_CALL(*mockAbilityMgr, DisconnectAbility(::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Invoke([&](const sptr<AAFwk::IAbilityConnection> &) {
+            lockFreeDuringIpc = abilityManagerHelper->mutex_.try_lock();
+            if (lockFreeDuringIpc) {
+                abilityManagerHelper->mutex_.unlock();
+            }
+            return ERR_OK;
+        }));
+
+    abilityManagerHelper->RemoveConnection(connection);
+    EXPECT_TRUE(lockFreeDuringIpc);
+    EXPECT_EQ(abilityManagerHelper->subscriberConnection_.size(), 0);
+}
+
+/**
+* @tc.name  : RemoveConnection_ConcurrentConnect_0001
+* @tc.desc  : Verify that an event arriving while RemoveConnection is blocked in IPC creates a new connection.
+* @tc.type: FUNC
+*/
+HWTEST_F(AbilityManagerHelperTest, RemoveConnection_ConcurrentConnect_0001, Level1)
+{
+    auto abilityManagerHelper = std::make_shared<AbilityManagerHelper>();
+    sptr<MockIAbilityManager> mockAbilityMgr = new MockIAbilityManager();
+    MockSaProxy(mockAbilityMgr);
+    Want want;
+    want.SetBundle("test.bundle");
+    ElementName element;
+    element.SetAbilityName("TestAbility");
+    want.SetElement(element);
+    CommonEventData event;
+    sptr<IRemoteObject> callerToken = nullptr;
+    const int32_t userId = 1;
+    std::string connectionKey =
+        want.GetBundle() + "_" + want.GetElement().GetAbilityName() + "_" + std::to_string(userId);
+    CommonEventData data;
+    sptr<StaticSubscriberConnection> oldConnection =
+        new (std::nothrow) StaticSubscriberConnection(data, connectionKey);
+    abilityManagerHelper->subscriberConnection_.emplace(connectionKey, oldConnection);
+
+    std::atomic<bool> disconnectEntered{false};
+    std::atomic<bool> allowDisconnectFinish{false};
+    EXPECT_CALL(*mockAbilityMgr, DisconnectAbility(::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Invoke([&](const sptr<AAFwk::IAbilityConnection> &) {
+            disconnectEntered = true;
+            for (int32_t i = 0; i < 400 && !allowDisconnectFinish.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return ERR_OK;
+        }));
+    EXPECT_CALL(*mockAbilityMgr, ConnectAbility(::testing::_, ::testing::_, ::testing::_, ::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Return(ERR_OK));
+
+    std::thread removeThread([&abilityManagerHelper, oldConnection]() {
+        abilityManagerHelper->RemoveConnection(oldConnection);
+    });
+    for (int32_t i = 0; i < 400 && !disconnectEntered.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(disconnectEntered.load());
+    int result = abilityManagerHelper->ConnectAbility(want, event, callerToken, userId);
+    allowDisconnectFinish = true;
+    removeThread.join();
+
+    EXPECT_EQ(result, ERR_OK);
+    auto it = abilityManagerHelper->subscriberConnection_.find(connectionKey);
+    ASSERT_NE(it, abilityManagerHelper->subscriberConnection_.end());
+    EXPECT_NE(it->second, oldConnection);
 }
 
 /**
