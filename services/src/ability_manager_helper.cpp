@@ -26,7 +26,6 @@
 namespace OHOS {
 namespace EventFwk {
 namespace {
-constexpr int32_t DISCONNECT_DELAY_TIME = 15000; // ms
 constexpr int32_t TIME_UNIT_SIZE = 1000;
 }
 
@@ -49,33 +48,55 @@ int AbilityManagerHelper::ConnectAbility(
             EVENT_LOGE(LOG_TAG_CES, "Failed to get system ability manager services ability");
             return;
         }
-        std::lock_guard<ffrt::mutex> lock(mutex_);
-        auto it = subscriberConnection_.find(connectionKey);
-        if (it != subscriberConnection_.end()) {
-            it->second->NotifyEvent(event);
-            EVENT_LOGD(LOG_TAG_CES, "Static cache sends events!");
-            result = ERR_OK;
-            return;
-        }
 
-        sptr<StaticSubscriberConnection> connection =
-            new (std::nothrow) StaticSubscriberConnection(event, connectionKey);
+        sptr<StaticSubscriberConnection> connection = GetOrCreateConnection(connectionKey, event, result);
         if (connection == nullptr) {
-            EVENT_LOGE(LOG_TAG_CES, "failed to create obj!");
-            result = -1;
             return;
         }
         result = abilityMgr->ConnectAbility(want, connection, callerToken, userId);
         if (result != ERR_OK) {
             EVENT_LOGE(LOG_TAG_CES, "Connect failed, result=%{public}d", result);
+            connection->MarkDisconnected();
+            {
+                std::lock_guard<ffrt::mutex> lock(mutex_);
+                auto it = subscriberConnection_.find(connectionKey);
+                if (it != subscriberConnection_.end() && it->second == connection) {
+                    subscriberConnection_.erase(it);
+                }
+            }
+            connection->Clear();
             return;
         }
-        subscriberConnection_[connectionKey] = connection;
-        DisconnectServiceAbilityDelay(connection, "");
         EVENT_LOGD(LOG_TAG_CES, "Connect success");
     });
     ffrt_->wait(handle);
     return result;
+}
+
+sptr<StaticSubscriberConnection> AbilityManagerHelper::GetOrCreateConnection(
+    const std::string &connectionKey, const CommonEventData &event, int32_t &result)
+{
+    std::lock_guard<ffrt::mutex> lock(mutex_);
+    auto it = subscriberConnection_.find(connectionKey);
+    if (it != subscriberConnection_.end()) {
+        if (!it->second->IsDisconnecting() && !it->second->IsDisconnected()) {
+            it->second->NotifyEvent(event);
+            EVENT_LOGD(LOG_TAG_CES, "Static cache sends events!");
+            result = ERR_OK;
+            return nullptr;
+        }
+        EVENT_LOGW(LOG_TAG_CES, "Existing connection is closing, replace it");
+        subscriberConnection_.erase(it);
+    }
+    sptr<StaticSubscriberConnection> connection =
+        new (std::nothrow) StaticSubscriberConnection(event, connectionKey);
+    if (connection == nullptr) {
+        EVENT_LOGE(LOG_TAG_CES, "failed to create obj!");
+        result = -1;
+        return nullptr;
+    }
+    subscriberConnection_[connectionKey] = connection;
+    return connection;
 }
 
 sptr<AAFwk::IAbilityManager> AbilityManagerHelper::GetAbilityMgrProxy()
@@ -109,7 +130,40 @@ void AbilityManagerHelper::DisconnectServiceAbilityDelay(
     std::function<void()> task = [connection, action, this]() {
         this->DisconnectAbility(connection, action);
     };
-    ffrt_->submit(task, ffrt::task_attr().delay(DISCONNECT_DELAY_TIME * TIME_UNIT_SIZE));
+    ffrt_->submit(task, ffrt::task_attr().delay(disconnectDelayTimeMs_ * TIME_UNIT_SIZE));
+}
+
+bool AbilityManagerHelper::PrepareDisconnect(
+    const sptr<StaticSubscriberConnection> &connection, const std::string &action)
+{
+    std::lock_guard<ffrt::mutex> lock(mutex_);
+    auto it = std::find_if(subscriberConnection_.begin(), subscriberConnection_.end(),
+        [&connection](const auto &pair) { return pair.second == connection; });
+    if (it == subscriberConnection_.end()) {
+        EVENT_LOGW(LOG_TAG_CES, "failed to find connection!");
+        return false;
+    }
+    if (connection->IsDisconnecting() || connection->IsDisconnected()) {
+        EVENT_LOGD(LOG_TAG_CES, "connection is disconnecting or disconnected!");
+        return false;
+    }
+    connection->RemoveEvent(action);
+    if (!connection->IsEmptyAction()) {
+        EVENT_LOGD(LOG_TAG_CES, "Event within 15 seconds!");
+        return false;
+    }
+    connection->SetDisconnecting(true);
+    return true;
+}
+
+void AbilityManagerHelper::EraseConnection(const sptr<StaticSubscriberConnection> &connection)
+{
+    std::lock_guard<ffrt::mutex> lock(mutex_);
+    auto it = std::find_if(subscriberConnection_.begin(), subscriberConnection_.end(),
+        [&connection](const auto &pair) { return pair.second == connection; });
+    if (it != subscriberConnection_.end()) {
+        subscriberConnection_.erase(it);
+    }
 }
 
 void AbilityManagerHelper::DisconnectAbility(
@@ -120,27 +174,29 @@ void AbilityManagerHelper::DisconnectAbility(
         EVENT_LOGW(LOG_TAG_CES, "connection is nullptr");
         return;
     }
-
-    std::lock_guard<ffrt::mutex> lock(mutex_);
-    auto it = std::find_if(subscriberConnection_.begin(), subscriberConnection_.end(),
-        [&connection](const auto &pair) { return pair.second == connection; });
-    if (it == subscriberConnection_.end()) {
-        EVENT_LOGW(LOG_TAG_CES, "failed to find connection!");
+    if (!PrepareDisconnect(connection, action)) {
         return;
     }
-    if (connection) {
-        connection->RemoveEvent(action);
-        if (!connection->IsEmptyAction()) {
-            EVENT_LOGD(LOG_TAG_CES, "Event within 15 seconds!");
+
+    sptr<AAFwk::IAbilityManager> abilityMgr = GetAbilityMgrProxy();
+    int32_t ret = ERR_INVALID_VALUE;
+    if (abilityMgr != nullptr) {
+        ret = IN_PROCESS_CALL(abilityMgr->DisconnectAbility(connection));
+    }
+    if (ret != ERR_OK) {
+        connection->SetDisconnecting(false);
+        if (connection->IsDisconnected()) {
+            EVENT_LOGD(LOG_TAG_CES, "Connection already disconnected, skip retry");
             return;
         }
+        EVENT_LOGE_LIMIT(LOG_TAG_CES, "DisconnectAbility failed, ret=%{public}d, retry later", ret);
+        DisconnectServiceAbilityDelay(connection, "");
+        return;
     }
-    sptr<AAFwk::IAbilityManager> abilityMgr = GetAbilityMgrProxy();
-    if (abilityMgr) {
-        IN_PROCESS_CALL_WITHOUT_RET(abilityMgr->DisconnectAbility(connection));
-    }
+
+    EraseConnection(connection);
+    connection->SetDisconnecting(false);
     connection->Clear();
-    subscriberConnection_.erase(it);
     EVENT_LOGD(LOG_TAG_CES, "erase connection!");
 }
 
@@ -151,20 +207,46 @@ void AbilityManagerHelper::RemoveConnection(const sptr<StaticSubscriberConnectio
         EVENT_LOGW(LOG_TAG_CES, "connection is nullptr");
         return;
     }
-    std::lock_guard<ffrt::mutex> lock(mutex_);
-    auto it = std::find_if(subscriberConnection_.begin(), subscriberConnection_.end(),
-        [&connection](const auto &pair) { return pair.second == connection; });
-    if (it == subscriberConnection_.end()) {
-        EVENT_LOGW(LOG_TAG_CES, "failed to find connection!");
+    connection->MarkDisconnected();
+    {
+        std::lock_guard<ffrt::mutex> lock(mutex_);
+        auto it = std::find_if(subscriberConnection_.begin(), subscriberConnection_.end(),
+            [&connection](const auto &pair) { return pair.second == connection; });
+        if (it == subscriberConnection_.end()) {
+            EVENT_LOGW(LOG_TAG_CES, "failed to find connection!");
+            return;
+        }
+        // Detach before binder IPC so that new events cannot reuse the connection being removed.
+        subscriberConnection_.erase(it);
+        connection->SetDisconnecting(true);
+    }
+
+    sptr<AAFwk::IAbilityManager> abilityMgr = GetAbilityMgrProxy();
+    int32_t ret = ERR_INVALID_VALUE;
+    if (abilityMgr != nullptr) {
+        ret = IN_PROCESS_CALL(abilityMgr->DisconnectAbility(connection));
+    }
+    if (ret != ERR_OK) {
+        EVENT_LOGW(LOG_TAG_CES, "DisconnectAbility failed when removing connection, ret=%{public}d", ret);
+    }
+
+    connection->SetDisconnecting(false);
+    connection->Clear();
+    EVENT_LOGD(LOG_TAG_CES, "erase connection!");
+}
+
+void AbilityManagerHelper::HandleDisconnectDone(const sptr<StaticSubscriberConnection> &connection)
+{
+    EVENT_LOGD(LOG_TAG_CES, "enter");
+    if (connection == nullptr) {
+        EVENT_LOGW(LOG_TAG_CES, "connection is nullptr");
         return;
     }
-    sptr<AAFwk::IAbilityManager> abilityMgr = GetAbilityMgrProxy();
-    if (abilityMgr) {
-        IN_PROCESS_CALL_WITHOUT_RET(abilityMgr->DisconnectAbility(connection));
-    }
+    connection->MarkDisconnected();
+    EraseConnection(connection);
+    connection->SetDisconnecting(false);
     connection->Clear();
-    subscriberConnection_.erase(it);
-    EVENT_LOGD(LOG_TAG_CES, "erase connection!");
+    EVENT_LOGD(LOG_TAG_CES, "erase connection after disconnect done!");
 }
 }  // namespace EventFwk
 }  // namespace OHOS

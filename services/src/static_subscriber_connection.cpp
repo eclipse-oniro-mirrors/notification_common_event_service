@@ -33,27 +33,52 @@ void StaticSubscriberConnection::OnAbilityConnectDone(
     const AppExecFwk::ElementName &element, const sptr<IRemoteObject> &remoteObject, int resultCode)
 {
     std::vector<CommonEventData> pendingEvents;
+    bool connectFailed = false;
     {
         std::lock_guard<ffrt::recursive_mutex> lock(mutex_);
+        if (disconnected_.load()) {
+            EVENT_LOGW(LOG_TAG_STATIC, "Connection already disconnected, ignore late connect callback");
+            return;
+        }
         InitProxy(remoteObject);
         std::string bundleName = element.GetURI();
         EVENT_LOGI(LOG_TAG_STATIC, "called, %{public}s", bundleName.c_str());
-        if (proxy_ == nullptr) {
-            // The proxy is unavailable, keep the cached events so that they can be delivered by the next
-            // connection attempt. Calling NotifyEvent here would push_back into events_ while iterating it.
-            EVENT_LOGW(LOG_TAG_STATIC, "Proxy is invalid, keep %{public}zu cached events", events_.size());
-            return;
+        if (resultCode != ERR_OK || proxy_ == nullptr) {
+            // The proxy is unavailable, remove the connection from the manager so that it does not leak.
+            EVENT_LOGW(LOG_TAG_STATIC, "Connect failed, resultCode=%{public}d, drop %{public}zu cached events",
+                resultCode, events_.size());
+            disconnected_.store(true);
+            connectFailed = true;
+        } else {
+            pendingEvents.swap(events_);
         }
-        pendingEvents.swap(events_);
+    }
+    wptr<StaticSubscriberConnection> wThis = this;
+    sptr<StaticSubscriberConnection> sThis = wThis.promote();
+    if (sThis == nullptr) {
+        return;
+    }
+    if (connectFailed) {
+        AbilityManagerHelper::GetInstance()->RemoveConnection(sThis);
+        sThis->Clear();
+        return;
     }
     for (auto &event : pendingEvents) {
         NotifyEvent(event);
+    }
+    if (pendingEvents.empty()) {
+        // No event triggered the idle disconnect timer, schedule one here after the connection is established.
+        AbilityManagerHelper::GetInstance()->DisconnectServiceAbilityDelay(sThis, "");
     }
 }
 
 void StaticSubscriberConnection::NotifyEvent(const CommonEventData &event)
 {
     std::lock_guard<ffrt::recursive_mutex> lock(mutex_);
+    if (disconnected_.load()) {
+        EVENT_LOGW_LIMIT(LOG_TAG_STATIC, "Connection is disconnected, drop event");
+        return;
+    }
     if (proxy_ == nullptr) {
         events_.push_back(event);
         EVENT_LOGW_LIMIT(LOG_TAG_STATIC, "Cache events");
@@ -124,7 +149,21 @@ void StaticSubscriberConnection::Clear()
     proxy_ = nullptr;
 }
 
+void StaticSubscriberConnection::MarkDisconnected()
+{
+    std::lock_guard<ffrt::recursive_mutex> lock(mutex_);
+    disconnected_.store(true);
+}
+
 void StaticSubscriberConnection::OnAbilityDisconnectDone(const AppExecFwk::ElementName &element, int resultCode)
-{}
+{
+    EVENT_LOGI(LOG_TAG_STATIC, "called, resultCode=%{public}d, %{public}s", resultCode, element.GetURI().c_str());
+    wptr<StaticSubscriberConnection> wThis = this;
+    sptr<StaticSubscriberConnection> sThis = wThis.promote();
+    if (sThis == nullptr) {
+        return;
+    }
+    AbilityManagerHelper::GetInstance()->HandleDisconnectDone(sThis);
+}
 }  // namespace EventFwk
 }  // namespace OHOS

@@ -153,6 +153,28 @@ HWTEST_F(StaticSubscriberConnectionUnitTest, OnAbilityConnectDoneTest_0300, Func
 }
 
 /*
+ * @tc.name: OnAbilityDisconnectDoneTest_0100
+ * @tc.desc: Test OnAbilityDisconnectDone marks the connection disconnected and clears the proxy.
+ * @tc.type: FUNC
+ */
+HWTEST_F(StaticSubscriberConnectionUnitTest, OnAbilityDisconnectDoneTest_0100, Function | MediumTest | Level1)
+{
+    GTEST_LOG_(INFO) << "OnAbilityDisconnectDoneTest_0100 start!";
+    CommonEventData data;
+    sptr<StaticSubscriberConnection> conn = new (std::nothrow) StaticSubscriberConnection(data, "");
+    ASSERT_NE(nullptr, conn);
+    sptr<IRemoteObject> mockSubscriber = new MockStaticSubscriber();
+    conn->InitProxy(mockSubscriber);
+    ASSERT_NE(conn->proxy_, nullptr);
+
+    AppExecFwk::ElementName element;
+    conn->OnAbilityDisconnectDone(element, ERR_OK);
+    EXPECT_TRUE(conn->IsDisconnected());
+    EXPECT_EQ(conn->proxy_, nullptr);
+    GTEST_LOG_(INFO) << "OnAbilityDisconnectDoneTest_0100 end!";
+}
+
+/*
  * @tc.name: NotifyEvent_0100
  * @tc.desc: Test that NotifyEvent can correctly cache event and action.
  * @tc.type: FUNC

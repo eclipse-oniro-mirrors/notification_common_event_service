@@ -18,6 +18,8 @@
 
 #include <ffrt.h>
 
+#include <atomic>
+
 #include "ability_connect_callback_stub.h"
 #include "common_event_data.h"
 #include "remote_death_recipient.h"
@@ -65,6 +67,19 @@ public:
     {
         return action_.empty();
     }
+    bool IsDisconnecting() const
+    {
+        return disconnecting_.load();
+    }
+    void SetDisconnecting(bool disconnecting)
+    {
+        disconnecting_.store(disconnecting);
+    }
+    bool IsDisconnected() const
+    {
+        return disconnected_.load();
+    }
+    void MarkDisconnected();
     void Clear();
 
 private:
@@ -76,6 +91,8 @@ private:
     std::vector<std::string> action_;
     std::shared_ptr<ffrt::queue> staticNotifyQueue_ = nullptr;
     std::string connectionKey_ = "";
+    std::atomic<bool> disconnecting_{false};
+    std::atomic<bool> disconnected_{false};
 };
 }  // namespace EventFwk
 }  // namespace OHOS

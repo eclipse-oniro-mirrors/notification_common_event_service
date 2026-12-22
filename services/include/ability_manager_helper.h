@@ -50,14 +50,20 @@ public:
     void DisconnectServiceAbilityDelay(
         const sptr<StaticSubscriberConnection> &connection, const std::string &action);
     void RemoveConnection(const sptr<StaticSubscriberConnection> &connection);
+    void HandleDisconnectDone(const sptr<StaticSubscriberConnection> &connection);
 
 private:
     sptr<AAFwk::IAbilityManager> GetAbilityMgrProxy();
     void DisconnectAbility(const sptr<StaticSubscriberConnection> &connection, const std::string &action);
+    sptr<StaticSubscriberConnection> GetOrCreateConnection(
+        const std::string &connectionKey, const CommonEventData &event, int32_t &result);
+    bool PrepareDisconnect(const sptr<StaticSubscriberConnection> &connection, const std::string &action);
+    void EraseConnection(const sptr<StaticSubscriberConnection> &connection);
 
     ffrt::mutex mutex_;
     std::map<std::string, sptr<StaticSubscriberConnection>> subscriberConnection_;
     std::shared_ptr<ffrt::queue> ffrt_ = nullptr;
+    int32_t disconnectDelayTimeMs_ = 15000;
 };
 }  // namespace EventFwk
 }  // namespace OHOS
