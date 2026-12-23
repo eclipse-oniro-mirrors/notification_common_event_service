@@ -138,9 +138,6 @@ static const std::unordered_map<std::string, std::pair<PermissionState, std::vec
     {CommonEventSupport::COMMON_EVENT_VOLUME_EJECT,
         {PermissionState::DEFAULT, {"ohos.permission.STORAGE_MANAGER"}}
     },
-    {CommonEventSupport::COMMON_EVENT_VISIBLE_ACCOUNTS_UPDATED,
-            {PermissionState::DEFAULT, {"ohos.permission.GET_APP_ACCOUNTS"}}
-    },
     {CommonEventSupport::COMMON_EVENT_ACCOUNT_DELETED,
         {PermissionState::DEFAULT, {"ohos.permission.INTERACT_ACROSS_LOCAL_ACCOUNTS"}}
     },

@@ -1071,7 +1071,6 @@ public:
 
     /**
      * Indicates the action of a common event that the account visible changed.
-     * To subscribe to this common event, your application must have the ohos.permission.GET_APP_ACCOUNTS permission.
      * This is a protected common event, which can be sent only by the system.
      */
     static const std::string COMMON_EVENT_VISIBLE_ACCOUNTS_UPDATED;
