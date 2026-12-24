@@ -1209,7 +1209,6 @@ const std::string CommonEventSupport::COMMON_EVENT_VOLUME_EJECT = "usual.event.d
 
 /**
  * Indicates the action of a common event that the account visible changed.
- * To subscribe to this common event, your application must have the ohos.permission.GET_APP_ACCOUNTS permission.
  * This is a protected common event, which can be sent only by the system.
  */
 const std::string CommonEventSupport::COMMON_EVENT_VISIBLE_ACCOUNTS_UPDATED =
@@ -2857,7 +2856,6 @@ void CommonEventSupport::Init()
 
     /**
      * Indicates the action of a common event that the account visible changed.
-     * To subscribe to this common event, your application must have the ohos.permission.GET_APP_ACCOUNTS permission.
      * This is a protected common event, which can be sent only by the system.
      */
     commonEventSupport_.emplace_back(COMMON_EVENT_VISIBLE_ACCOUNTS_UPDATED);
